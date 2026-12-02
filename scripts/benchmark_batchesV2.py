@@ -33,62 +33,13 @@ from sam3.train.transforms.basic_for_api import (
 )
 
 
-# ---------------------------------------------------------------------------
-# Parametros fijos del experimento
-# ---------------------------------------------------------------------------
-BATCH_SIZES = [1, 2, 4, 8, 16, 32]
-RESOLUTION = 1008   # Lado del cuadrado al que se redimensiona cada imagen
-THRESHOLD = 0.5     # Puntuacion minima para conservar una deteccion
+import sam3_pipeline as pipeline
+from sam3_pipeline import (
+    BATCH_SIZES, RESOLUTION, THRESHOLD, save_json, write_csv, sha256_file,
+    git_state, check_exclusive, load_manifest, load_model, build_pipeline,
+)
 
 
-# ---------------------------------------------------------------------------
-# Utilidades generales
-# ---------------------------------------------------------------------------
-def save_json(path, data):
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
-def write_csv(path, records):
-    """Reescribe el CSV completo; las columnas salen de las claves del primer registro."""
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(records[0]))
-        writer.writeheader()
-        writer.writerows(records)
-
-
-def sha256_file(path, chunk_size=8 * 1024 * 1024):
-    """Hash SHA-256 leyendo por bloques, para no cargar en memoria ficheros de varios GB."""
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def git_state(path):
-    """El diff conserva cambios locales que el commit por si solo no identifica."""
-    def run(*args):
-        return subprocess.check_output(
-            ["git", "-C", str(path), *args], text=True, stderr=subprocess.DEVNULL
-        ).strip()
-    try:
-        return {"commit": run("rev-parse", "HEAD"),
-                "status": run("status", "--porcelain"), "diff": run("diff", "HEAD")}
-    except (OSError, subprocess.CalledProcessError):
-        return None
-
-
-def check_exclusive(handle):
-    """La energia es de toda la GPU: otro proceso invalidaria su atribucion."""
-    others = [p.pid for p in nvml.nvmlDeviceGetComputeRunningProcesses(handle)
-              if p.pid != os.getpid()]
-    if others:
-        raise RuntimeError(f"GPU compartida con procesos {others}; no medir energia")
-
-
-# ---------------------------------------------------------------------------
-# Entradas: argumentos y manifest
-# ---------------------------------------------------------------------------
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, required=True)
@@ -106,27 +57,6 @@ def arguments():
     return a
 
 
-def load_manifest(path, batch_size):
-    """Lee el manifest y comprueba que todas las imagenes existen y se reparten en batches completos.
-
-    Devuelve la ruta absoluta (las imagenes son relativas a su carpeta) y el contenido.
-    """
-    manifest_path = path.resolve()
-    manifest = json.loads(manifest_path.read_text())
-    samples = manifest["samples"]
-    if not samples or len(samples) % batch_size:
-        raise ValueError("El numero de imagenes debe ser positivo y divisible por batch size")
-    for s in samples:
-        if not (manifest_path.parent / s["image"]).is_file():
-            raise FileNotFoundError(manifest_path.parent / s["image"])
-    if len({s["sample_id"] for s in samples}) != len(samples):
-        raise ValueError("Los sample_id deben ser unicos")
-    return manifest_path, manifest
-
-
-# ---------------------------------------------------------------------------
-# Metadatos para reproducir el experimento
-# ---------------------------------------------------------------------------
 def build_configuration(args, samples, gpu_uuid):
     """Todo lo necesario para saber, a posteriori, con que se obtuvo cada resultado."""
     return {
@@ -147,6 +77,7 @@ def build_configuration(args, samples, gpu_uuid):
         "sam3_git": git_state(Path(sam3.__file__).parent),
         "benchmark_git": git_state(Path(__file__).parent),
         "script_sha256": sha256_file(__file__),
+        "pipeline_script_sha256": sha256_file(pipeline.__file__),
         "checkpoint": str(args.checkpoint.resolve()) if args.checkpoint else "builder_default_unresolved",
         "checkpoint_sha256": sha256_file(args.checkpoint) if args.checkpoint else None,
         # Que se mide exactamente (para interpretar los numeros)
@@ -157,70 +88,6 @@ def build_configuration(args, samples, gpu_uuid):
     }
 
 
-# ---------------------------------------------------------------------------
-# Modelo y preparacion de datos
-# ---------------------------------------------------------------------------
-def load_model(checkpoint):
-    """Construye SAM 3 original en modo evaluacion y mide cuanto tarda la carga."""
-    torch.cuda.synchronize()
-    t = time.perf_counter()
-    kwargs = {"checkpoint_path": str(checkpoint)} if checkpoint else {}
-    model = build_sam3_image_model(**kwargs).eval()
-    torch.cuda.synchronize()
-    return model, time.perf_counter() - t
-
-
-def build_pipeline():
-    """Preprocesado y postprocesado del notebook oficial de SAM 3."""
-    transform = ComposeAPI(transforms=[
-        # Redimensiona a un cuadrado RESOLUTION x RESOLUTION (sin mantener proporcion).
-        RandomResizeAPI(sizes=RESOLUTION, max_size=RESOLUTION, square=True,
-                        consistent_transform=False),
-        ToTensorAPI(),
-        # Lleva los pixeles de [0, 1] a [-1, 1].
-        NormalizeAPI(mean=[0.5] * 3, std=[0.5] * 3),
-    ])
-    postprocessor = PostProcessImage(
-        max_dets_per_img=-1,             # Sin limite de detecciones por imagen
-        iou_type="segm",                 # Devolver mascaras, no solo cajas
-        use_original_sizes_box=True,     # Cajas en coordenadas de la imagen original
-        use_original_sizes_mask=True,    # Mascaras reescaladas al tamano original (en GPU)
-        convert_mask_to_rle=False,       # Mascaras como tensores, sin comprimir
-        detection_threshold=THRESHOLD,
-        to_cpu=False,                    # La copia a CPU se hace despues, dentro del tiempo medido
-    )
-    return transform, postprocessor
-
-
-def make_datapoint(image_path, query_id, prompt, transform):
-    """Convierte una imagen + un prompt de texto en la entrada que espera SAM 3.
-
-    Un Datapoint contiene imagenes y "consultas" (find queries). Aqui hay una sola
-    imagen y una sola consulta: "encuentra todos los <prompt>".
-    query_id identifica la consulta; el postprocesador devuelve los resultados
-    en un diccionario indexado por ese id.
-    """
-    with Image.open(image_path) as src:
-        image = src.convert("RGB")
-    width, height = image.size
-    point = Datapoint(find_queries=[], images=[
-        SAMImage(data=image, objects=[], size=[height, width])
-    ])
-    point.find_queries.append(FindQueryLoaded(
-        query_text=prompt, image_id=0, object_ids_output=[],
-        is_exhaustive=True, query_processing_order=0,
-        inference_metadata=InferenceMetadata(
-            coco_image_id=query_id, original_image_id=query_id,
-            original_category_id=1, original_size=[height, width],
-            object_id=0, frame_index=0,
-        ),
-    ))
-    return transform(point)
-
-
-# ---------------------------------------------------------------------------
-# Programa principal
-# ---------------------------------------------------------------------------
 def main():
     # Marcas usadas en los comentarios para localizar las mediciones:
     #   [MEDICION TIEMPO]   cronometro (time.perf_counter)
@@ -290,48 +157,12 @@ def main():
         # (aqui solo se definen las funciones; se ejecutan en las etapas 6 y 7)
         # ==================================================================
         def one_batch(start, save=False):
-            """Procesa un batch de imagenes de principio a fin y devuelve cuantas detecciones hay en cada una.
-
-            Todas las etapas estan incluidas; variables GPU mueren al retornar.
-            """
-            group = samples[start:start + args.batch_size]
-
-            # 5.1 [CPU] Leer de disco, decodificar y redimensionar cada imagen.
-            # query_id = posicion global + 1: con el se recuperan los resultados de cada imagen.
-            points = [make_datapoint(manifest_path.parent / sample["image"],
-                                     start + offset + 1, args.prompt, transform)
-                      for offset, sample in enumerate(group)]
-
-            # 5.2 [CPU] Juntar las imagenes en un unico tensor de batch.
-            # Collate crea un batch real, no un bucle de forwards individuales.
-            batch = collate_fn_api(points, dict_key="input")["input"]
-
-            # 5.3 [CPU -> GPU] Copiar el batch a la memoria de la GPU.
-            batch = copy_data_to_device(batch, torch.device("cuda"), non_blocking=True)
-
-            # 5.4 [GPU] Inferencia del modelo (un solo forward para todo el batch).
-            # Es asincrona: Python solo encola los kernels y sigue sin esperar.
-            output = model(batch)
-
-            # 5.5 [GPU] Postprocesado: filtrar por THRESHOLD y reescalar cajas
-            # y mascaras al tamano original de cada imagen.
-            results = postprocessor.process_results(output, batch.find_metadatas)
-
-            # 5.6 [GPU -> CPU] Copiar las predicciones de cada imagen a CPU.
-            # .cpu() obliga a esperar a que la GPU termine todo lo anterior.
-            counts = []
-            for offset, sample in enumerate(group):
-                item = results[start + offset + 1]
-                cpu = {k: item[k].detach().cpu() for k in ("masks", "boxes", "scores")}
-                counts.append(int(cpu["scores"].numel()))
-                if save:  # Esta ruta SOLO se ejecuta en una pasada extra no medida.
-                    dest = args.output / "predictions"
-                    dest.mkdir(exist_ok=True)
-                    np.savez_compressed(dest / (sample["sample_id"] + ".npz"),
-                                        **{k: v.float().numpy() if v.is_floating_point()
-                                           else v.numpy() for k, v in cpu.items()})
-                del cpu
-            return counts
+            # Pipeline identico al del profiler; aqui sin instrumentacion.
+            return pipeline.process_batch(
+                samples, start, args.batch_size, manifest_path.parent,
+                args.prompt, model, transform, postprocessor,
+                save_dir=args.output / "predictions" if save else None,
+            )
 
         def run_pass(save=False):
             """Procesa TODAS las imagenes del manifest, batch a batch.
