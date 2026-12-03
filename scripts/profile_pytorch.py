@@ -49,8 +49,8 @@ def main():
         raise RuntimeError("Este entorno no anuncia profiling CUDA; revisa soporte CUPTI")
     manifest_path, manifest = pipeline.load_manifest(a.manifest, a.batch_size)
     samples = manifest["samples"]
-    # Un batch para inicializar el profiler y luego los batches activos.
-    needed = (a.batches + 1) * a.batch_size
+    # El calentamiento reutiliza el primer batch; no necesita imagenes extra.
+    needed = a.batches * a.batch_size
     if needed > len(samples):
         raise ValueError(f"Se necesitan {needed} imagenes; el manifest contiene {len(samples)}")
     if a.checkpoint and not a.checkpoint.is_file():
@@ -80,7 +80,6 @@ def main():
             "warmup_batches_outside_profiler": a.warmup,
             "profiler_warmup_batches": 1, "active_batches": a.batches,
             "active_sample_ids": [s["sample_id"] for s in samples[:needed]],
-            #"active_sample_ids": [s["sample_id"] for s in samples[a.batch_size:needed]],
             "prompt": a.prompt, "record_shapes": a.record_shapes,
             "profile_memory": False, "with_stack": False,
             "autocast": "bfloat16", "tf32_allowed": True, "mlp": "original_unmodified",
@@ -130,7 +129,8 @@ def main():
             ) as prof:
                 for step in range(a.batches + 1):
                     with record_function("batch_pipeline"):
-                        counts = one_batch(step * a.batch_size)
+                        # step 0: warmup; pasos 1..N: recorrer todas las imagenes desde cero.
+                        counts = one_batch(max(0, step - 1) * a.batch_size)
                         # Igual que el benchmark: finalizar cada batch antes
                         # del siguiente. La espera queda etiquetada aparte.
                         with record_function("08_batch_completion_wait"):
