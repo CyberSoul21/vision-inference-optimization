@@ -1,0 +1,48 @@
+{
+  "created_utc": "2026-12-03T11:24:43.289344+00:00",
+  "hostname": "berlin.unizar.es",
+  "python": "3.9.16",
+  "torch": "2.8.0+cu126",
+  "cuda_runtime": "12.6",
+  "gpu": "NVIDIA A10",
+  "gpu_uuid": "GPU-6557274d-fe1e-62a1-2378-8b7e95ea6d0b",
+  "cuda_visible_devices": "1",
+  "driver": "570.86.15",
+  "torch_cpu_threads": 16,
+  "batch_size": 4,
+  "num_images": 128,
+  "warmup_passes": 2,
+  "measured_passes": 1,
+  "prompt": "fish",
+  "resolution": [
+    1008,
+    1008
+  ],
+  "threshold": 0.5,
+  "autocast_dtype": "bfloat16",
+  "tf32_allowed": true,
+  "mlp": "original_unmodified",
+  "sam3_git": {
+    "commit": "0570b3a5be9c4e694f23d85232fb55f4a6f1f7fc",
+    "status": "",
+    "diff": ""
+  },
+  "benchmark_git": {
+    "commit": "98c22214536dfbac5725ce96909804503f39d7e3",
+    "status": "?? results/profiling/",
+    "diff": ""
+  },
+  "script_sha256": "cccdb6e355df445111b681e430652e66c59eab2541bcb78ce398240587c9a81f",
+  "pipeline_script_sha256": "8e29cfd7fa5b491cb16e40373a197b23577885146644e460a425061fe7edaa29",
+  "checkpoint": "builder_default_unresolved",
+  "checkpoint_sha256": null,
+  "measurement": "local_file_read_to_cpu_predictions",
+  "profiling": true,
+  "capture_scope": "measured_passes_only; excludes_setup_warmup_predictions",
+  "performance_note": "Diagnostic run; profiler overhead affects time and energy",
+  "execution": "serial_batches_no_explicit_prefetch_or_overlap",
+  "energy_scope": "whole_GPU_gross_energy_including_idle_during_CPU_work",
+  "disk_cache": "not_flushed; warmup_reads_same_files",
+  "setup_seconds": 6.654393198899925,
+  "parameter_dtype": "torch.float32"
+}
